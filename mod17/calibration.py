@@ -575,10 +575,6 @@ class StochasticSampler(AbstractSampler):
         The function to call (with driver data and parameters); this function
         should take driver data as positional arguments and the model
         parameters as a `*Sequence`; it should require no external state.
-    observed : Sequence
-        Sequence of observed values that will be used to calibrate the model;
-        i.e., model is scored by how close its predicted values are to the
-        observed values
     params_dict : dict or None
         Dictionary of model parameters, to be used as initial values and as
         the basis for constructing a new dictionary of optimized parameters
@@ -587,6 +583,8 @@ class StochasticSampler(AbstractSampler):
     weights : Sequence or None
         Optional sequence of weights applied to the model residuals (as in
         weighted least squares)
+    model_name : str or None
+        The name of the (sub-model) to run, e.g., "GPP" or "NPP"
     constraints : Sequence or None
         Sequence of one or more Callables (function) that return a competing
         value of the objective function (e.g., an RMSE). If there is more than
