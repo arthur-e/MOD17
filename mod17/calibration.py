@@ -3,7 +3,11 @@ Calibration of MOD17 against a representative, global eddy covariance (EC)
 flux tower network. The model calibration is based on Markov-Chain Monte
 Carlo (MCMC). Example use:
 
+    # Calibrate the GPP model for PFT class 1
     python calibration.py tune-gpp --pft=1
+
+    # Calibrate the GPP model...using a specific configuration file
+    python calibration.py tune-gpp --config=my_config_file.json --pft=1
 
 The general calibration protocol used here involves:
 
