@@ -13,7 +13,7 @@ import numpy as np
 import h5py
 import arviz as az
 import pymc as pm
-import aesara.tensor as at
+import pytensor.tensor as pt
 import mod17
 from numbers import Number
 from typing import Callable, Sequence
@@ -109,7 +109,7 @@ class VNP17StochasticSampler(MOD17StochasticSampler):
             vpd1 = self.params['vpd1']
             # Convert model parameters to a tensor vector
             params_list = [LUE_max, tmin0, tmin1, vpd0, vpd1]
-            params = at.as_tensor_variable(params_list)
+            params = pt.as_tensor_variable(params_list)
             # Key step: Define the log-likelihood as an added potential
             pm.Potential('likelihood', log_likelihood(params))
         return model
@@ -176,7 +176,7 @@ class VNP17StochasticSampler(MOD17StochasticSampler):
                 Q10_livewood, Q10_froot, froot_leaf_ratio, livewood_leaf_ratio,
                 leaf_mr_base, froot_mr_base, livewood_mr_base
             ]
-            params = at.as_tensor_variable(params_list)
+            params = pt.as_tensor_variable(params_list)
             # Key step: Define the log-likelihood as an added potential
             pm.Potential('likelihood', log_likelihood(params))
         return model

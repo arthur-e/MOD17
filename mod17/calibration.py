@@ -353,9 +353,7 @@ class AbstractSampler(object):
             for p in self.required_parameters[self.name]
         ], axis = -1)
 
-    def get_trace(
-            self, thin: int = None, burn: int = None
-        ) -> az.data.inference_data.InferenceData:
+    def get_trace(self, thin: int = None, burn: int = None):
         '''
         Extracts the trace from the backend data store.
 
