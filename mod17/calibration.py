@@ -3,7 +3,11 @@ Calibration of MOD17 against a representative, global eddy covariance (EC)
 flux tower network. The model calibration is based on Markov-Chain Monte
 Carlo (MCMC). Example use:
 
+    # Calibrate the GPP model for PFT class 1
     python calibration.py tune-gpp --pft=1
+
+    # Calibrate the GPP model...using a specific configuration file
+    python calibration.py tune-gpp --config=my_config_file.json --pft=1
 
 The general calibration protocol used here involves:
 
@@ -27,7 +31,7 @@ eliminate autocorrelation, e.g., in Python:
 A thinned posterior can be exported from the command line:
 
 ```py
-$ python calibration.py export-bplut output.csv --burn=1000 --thin=10
+$ python calibration.py export-posterior output.csv --burn=1000 --thin=10
 ```
 
 References:
@@ -46,15 +50,16 @@ import numpy as np
 import h5py
 import arviz as az
 import pymc as pm
-import aesara.tensor as at
+import pytensor.tensor as pt
 import mod17
 from functools import partial
-from multiprocessing import get_context, set_start_method
+from multiprocessing import get_context
 from numbers import Number
 from typing import Callable, Sequence
 from pathlib import Path
 from matplotlib import pyplot
 from scipy import signal
+from scipy.stats import gmean
 from mod17 import MOD17, PFT_VALID
 from mod17.utils import pft_dominant, restore_bplut, write_bplut, rmsd
 
@@ -63,7 +68,7 @@ MOD17_DIR = os.path.dirname(mod17.__file__)
 pyplot.rcParams['figure.constrained_layout.use'] = True
 
 
-class BlackBoxLikelihood(at.Op):
+class BlackBoxLikelihood(pt.Op):
     '''
     A custom Theano operator that calculates the "likelihood" of model
     parameters; it takes a vector of values (the parameters that define our
@@ -85,13 +90,23 @@ class BlackBoxLikelihood(at.Op):
     objective : str
         Name of the objective (or "loss") function to use, one of
         ('rmsd', 'gaussian', 'kge'); defaults to "rmsd"
+    constraints : Sequence or None
+        Sequence of one or more Callables (function) that return a competing
+        value of the objective function (e.g., an RMSE). If there is more than
+        one Callable, they are each called and the largest value is retained.
+        If the (final) return value is greater than the value of the original
+        objective function, than that value is returned instead. This is a way
+        to tell the sampler that certain conditions are associated, e.g., with
+        very high RMSE. Each Callable should take one argument: a vector of
+        model predictions.
     '''
-    itypes = [at.dvector] # Expects a vector of parameter values when called
-    otypes = [at.dscalar] # Outputs a single scalar value (the log likelihood)
+    itypes = [pt.dvector] # Expects a vector of parameter values when called
+    otypes = [pt.dscalar] # Outputs a single scalar value (the log likelihood)
 
     def __init__(
             self, model: Callable, observed: Sequence, x: Sequence = None,
-            weights: Sequence = None, objective: str = 'rmsd'):
+            weights: Sequence = None, objective: str = 'rmsd',
+            constraints: Sequence = None):
         '''
         Initialise the Op with various things that our log-likelihood function
         requires. The observed data ("observed") and drivers ("x") must be
@@ -101,11 +116,16 @@ class BlackBoxLikelihood(at.Op):
         self.observed = observed
         self.x = x
         self.weights = weights
-        if objective in ('rmsd', 'rmse'):
+        self.constraints = constraints
+        if objective.lower() in ('rmsd', 'rmse'):
             self._loglik = self.loglik
-        elif objective == 'gaussian':
+        elif objective.lower() in ('nrmsd', 'nrmse'):
+            self._loglik = self.loglik_norm
+        elif objective.lower() in ('weighted_nrmsd', 'weighted_nrmse'):
+            self._loglik = self.loglik_norm_weighted
+        elif objective.lower() == 'gaussian':
             self._loglik = self.loglik_gaussian
-        elif objective == 'kge':
+        elif objective.lower() == 'kge':
             self._loglik = self.loglik_kge
         else:
             raise ValueError('Unknown "objective" function specified')
@@ -135,9 +155,101 @@ class BlackBoxLikelihood(at.Op):
         '''
         predicted = self.model(params, *x)
         if self.weights is not None:
-            return -np.sqrt(
+            result = -np.sqrt(
                 np.nanmean(((predicted - observed) * self.weights) ** 2))
-        return -np.sqrt(np.nanmean(((predicted - observed)) ** 2))
+        else:
+            result = -np.sqrt(np.nanmean(((predicted - observed)) ** 2))
+        if self.constraints is not None:
+            if len(self.constraints) > 0:
+                constrained_result = np.max(np.array([
+                    func(predicted) for func in self.constraints
+                ]))
+                return np.max([result, constrained_result])
+        return result
+
+    def loglik_norm(
+            self, params: Sequence, observed: Sequence,
+            x: Sequence = None) -> Number:
+        '''
+        Pseudo-log likelihood, based on the normalized root-mean squared
+        deviation (nRMSD, %). The sign of then RMSD is forced to be negative
+        so as to allow for maximization of this objective function.
+
+        Parameters
+        ----------
+        params : Sequence
+            One or more model parameters
+        observed : Sequence
+            The observed values
+        x : Sequence or None
+            Input driver data
+
+        Returns
+        -------
+        Number
+            The (negative) root-mean squared deviation (RMSD) between the
+            predicted and observed values
+        '''
+        predicted = self.model(params, *x)
+        if self.weights is not None:
+            result = -np.sqrt(
+                np.nanmean(((predicted - observed) * self.weights) ** 2))
+        else:
+            result = -np.sqrt(np.nanmean(((predicted - observed)) ** 2))
+        # Normalize RMSE by the range of the observed
+        result = 100 * (result / (np.nanmax(observed) - np.nanmin(observed)))
+        if self.constraints is not None:
+            if len(self.constraints) > 0:
+                constrained_result = np.max(np.array([
+                    func(predicted) for func in self.constraints
+                ]))
+                # Geometric mean requires positive numbers
+                return -gmean([-result, -constrained_result])
+        return result
+
+    def loglik_norm_weighted(
+            self, params: Sequence, observed: Sequence,
+            x: Sequence = None) -> Number:
+        '''
+        Pseudo-log likelihood, based on the (weighted) normalized root-mean
+        squared deviation (nRMSD, %). The sign of then RMSD is forced to be
+        negative so as to allow for maximization of this objective function.
+        If constraints are not provided, the result is the same as
+        `loglik_norm()`; otherwise, a weight on the constraint cost is
+        applied, and the weight is assumed to be the last parameter of the
+        input `params` Sequence.
+
+        Parameters
+        ----------
+        params : Sequence
+            One or more model parameters
+        observed : Sequence
+            The observed values
+        x : Sequence or None
+            Input driver data
+
+        Returns
+        -------
+        Number
+            The (negative) root-mean squared deviation (RMSD) between the
+            predicted and observed values
+        '''
+        predicted = self.model(params[:-1], *x)
+        if self.weights is not None:
+            result = -np.sqrt(
+                np.nanmean(((predicted - observed) * self.weights) ** 2))
+        else:
+            result = -np.sqrt(np.nanmean(((predicted - observed)) ** 2))
+        # Normalize RMSE by the range of the observed
+        result = 100 * (result / (np.nanmax(observed) - np.nanmin(observed)))
+        if self.constraints is not None:
+            if len(self.constraints) > 0:
+                weight = params[-1] # The weight to put on joint constraints
+                constrained_result = np.max(np.array([
+                    func(predicted) for func in self.constraints
+                ]))
+                return -result + (weight * -constrained_result)
+        return result
 
     def loglik_gaussian(
             self, params: Sequence, observed: Sequence,
@@ -172,7 +284,8 @@ class BlackBoxLikelihood(at.Op):
             self, params: Sequence, observed: Sequence,
             x: Sequence = None) -> Number:
         r'''
-        Kling-Gupta efficiency.
+        Kling-Gupta efficiency. The best possible score is 1 and valid
+        scores may be any smaller number (including negative numbers).
 
         $$
         KGE = 1 - \sqrt{(r - 1)^2 + (\alpha - 1)^2 + (\beta - 1)^2}
@@ -193,9 +306,10 @@ class BlackBoxLikelihood(at.Op):
             The Kling-Gupta efficiency
         '''
         predicted = self.model(params, *x)
-        r = np.corrcoef(predicted, observed)[0, 1]
-        alpha = np.std(predicted) / np.std(observed)
-        beta = np.sum(predicted) / np.sum(observed)
+        mask = np.isnan(observed)
+        r = np.corrcoef(predicted[~mask], observed[~mask])[0, 1]
+        alpha = np.nanstd(predicted) / np.nanstd(observed)
+        beta = np.nanmean(predicted) / np.nanmean(observed)
         return 1 - np.sqrt((r - 1)**2 + (alpha - 1)**2 + (beta - 1)**2)
 
     def perform(self, node, inputs, outputs):
@@ -257,7 +371,8 @@ class AbstractSampler(object):
             return trace
         return trace.sel(draw = slice(burn, None, thin))
 
-    def plot_autocorr(self, thin: int = None, burn: int = None, **kwargs):
+    def plot_autocorr(
+            self, thin: int = None, burn: int = None, title = None, **kwargs):
         '''
         Auto-correlation plot for an MCMC sample.
 
@@ -278,9 +393,14 @@ class AbstractSampler(object):
             az.plot_autocorr(trace, **kwargs)
         else:
             burn = 0 if burn is None else burn
-            az.plot_autocorr(
-                trace.sel(draw = slice(burn, None, thin))['posterior'],
-                **kwargs)
+            try:
+                az.plot_autocorr(
+                    trace.sel(draw = slice(burn, None, thin))['posterior'],
+                    **kwargs)
+            except ZeroDivisionError:
+                raise ValueError('Cannot burn that many simples; reduce the burn-in')
+        if title is not None:
+            pyplot.title(title)
         pyplot.show()
 
     def plot_forest(self, **kwargs):
@@ -459,10 +579,6 @@ class StochasticSampler(AbstractSampler):
         The function to call (with driver data and parameters); this function
         should take driver data as positional arguments and the model
         parameters as a `*Sequence`; it should require no external state.
-    observed : Sequence
-        Sequence of observed values that will be used to calibrate the model;
-        i.e., model is scored by how close its predicted values are to the
-        observed values
     params_dict : dict or None
         Dictionary of model parameters, to be used as initial values and as
         the basis for constructing a new dictionary of optimized parameters
@@ -471,25 +587,33 @@ class StochasticSampler(AbstractSampler):
     weights : Sequence or None
         Optional sequence of weights applied to the model residuals (as in
         weighted least squares)
+    model_name : str or None
+        The name of the (sub-model) to run, e.g., "GPP" or "NPP"
+    constraints : Sequence or None
+        Sequence of one or more Callables (function) that return a competing
+        value of the objective function (e.g., an RMSE). If there is more than
+        one Callable, they are each called and the largest value is retained.
+        If the (final) return value is greater than the value of the original
+        objective function, than that value is returned instead. This is a way
+        to tell the sampler that certain conditions are associated, e.g., with
+        very high RMSE. Each Callable should take one argument: a vector of
+        model predictions.
     '''
     def __init__(
             self, config: dict, model: Callable, params_dict: dict = None,
             backend: str = None, weights: Sequence = None,
-            model_name: str = None):
+            model_name: str = None, constraints: Sequence = None):
         self.backend = backend
-        # Convert the BOUNDS into nested dicts for easy use
-        self.bounds = dict([
-            (key, dict([('lower', b[0]), ('upper', b[1])]))
-            for key, b in config['optimization']['bounds'].items()
-        ])
         self.config = config
+        self.constraints = constraints
         self.model = model
         if hasattr(model, '__name__'):
             self.name = model.__name__.strip('_').upper() # "_gpp" = "GPP"
         else:
             self.name = model_name
         self.params = params_dict
-        # Set the model's prior distribution assumptions
+        # Set the model's prior distribution assumptions and any fixed values
+        self.fixed = dict()
         self.prior = dict()
         for key in self.required_parameters[self.name]:
             # NOTE: This is the default only for LUE_max; other parameters,
@@ -503,10 +627,10 @@ class StochasticSampler(AbstractSampler):
 
     def run(
             self, observed: Sequence, drivers: Sequence,
-            draws = 1000, chains = 3, tune = 'lambda',
-            scaling: float = 1e-3, prior: dict = dict(),
+            draws = 1000, chains = 3, tune = 'lambda', scaling: float = 1e-3,
+            prior: dict = dict(), fixed: dict = dict(),
             check_shape: bool = False, save_fig: bool = False,
-            var_names: Sequence = None) -> None:
+            show_fig: bool = True, var_names: Sequence = None) -> None:
         '''
         Fits the model using DE-MCMCz approach. `tune="lambda"` (default) is
         recommended; lambda is related to the scale of the jumps learned from
@@ -531,12 +655,19 @@ class StochasticSampler(AbstractSampler):
         scaling : float
             Initial scale factor for epsilon (Default: 1e-3)
         prior : dict
+            Dictionary of parameters and their prior values;
+            should be of the form `{parameter: value}`
+        fixed : dict
+            Dictionary of parameters for which a fixed value should be used;
+            should be of the form `{parameter: value}`
         check_shape : bool
             True to require that input driver datasets have the same shape as
             the observed values (Default: False)
         save_fig : bool
             True to save figures to files instead of showing them
             (Default: False)
+        show_fig: bool
+            True to show the trace plot at the end of a run (Default: True)
         var_names : Sequence
             One or more variable names to show in the plot
         '''
@@ -545,8 +676,8 @@ class StochasticSampler(AbstractSampler):
         assert len(drivers) == len(self.required_drivers[self.name]),\
             'Did not receive expected number of driver datasets!'
         assert tune in ('lambda', 'scaling') or tune is None
-        # Update prior assumptions
-        self.prior.update(prior)
+        self.fixed.update(fixed) # Update parameters with fixed values
+        self.prior.update(prior) # Update prior assumptions
         # Generate an initial goodness-of-fit score
         predicted = self.model([
             self.params[p] for p in self.required_parameters[self.name]
@@ -580,7 +711,7 @@ class StochasticSampler(AbstractSampler):
                 az.plot_trace(trace, var_names = var_names)
             if save_fig:
                 pyplot.savefig('.'.join(self.backend.split('.')[:-1]) + '.png')
-            else:
+            elif show_fig:
                 pyplot.show()
 
 
@@ -656,19 +787,18 @@ class MOD17StochasticSampler(StochasticSampler):
         #   code block...are added to the model behind the scenes."
         with pm.Model() as model:
             # (Stochstic) Priors for unknown model parameters
-            LUE_max = pm.TruncatedNormal('LUE_max',
-                **self.prior['LUE_max'], **self.bounds['LUE_max'])
+            LUE_max = pm.TruncatedNormal('LUE_max', **self.prior['LUE_max'])
             # NOTE: tmin0, vpd0 are fixed at Collection 6.1 values
             tmin0 = self.params['tmin0']
-            tmin1 = pm.Uniform('tmin1', **self.bounds['tmin1'])
+            tmin1 = pm.Uniform('tmin1', **self.prior['tmin1'])
             # NOTE: Upper bound on `vpd1` is set by the maximum observed VPD
             vpd0 = self.params['vpd0']
             vpd1 = pm.Uniform('vpd1',
-                lower = self.bounds['vpd1']['lower'],
+                lower = self.prior['vpd1']['lower'],
                 upper = drivers[2].max().round(0))
             # Convert model parameters to a tensor vector
             params_list = [LUE_max, tmin0, tmin1, vpd0, vpd1]
-            params = at.as_tensor_variable(params_list)
+            params = pt.as_tensor_variable(params_list)
             # Key step: Define the log-likelihood as an added potential
             pm.Potential('likelihood', log_likelihood(params))
         return model
@@ -737,7 +867,7 @@ class MOD17StochasticSampler(StochasticSampler):
                 Q10_livewood, Q10_froot, froot_leaf_ratio, livewood_leaf_ratio,
                 leaf_mr_base, froot_mr_base, livewood_mr_base
             ]
-            params = at.as_tensor_variable(params_list)
+            params = pt.as_tensor_variable(params_list)
             # Key step: Define the log-likelihood as an added potential
             pm.Potential('likelihood', log_likelihood(params))
         return model
@@ -907,8 +1037,6 @@ class CalibrationAPI(object):
         if not all([p.shape == post[0].shape for p in post]):
             max_len = max([p.shape for p in post])[0]
             # ...Reshape all posteriors to match the greatest sample size
-            import ipdb
-            ipdb.set_trace()#FIXME
             post = [
                 np.pad(
                     p.astype(np.float32), (0, max_len - p.size),
@@ -1217,7 +1345,7 @@ class CalibrationAPI(object):
                         for i in range(0, len(out)):
                             out[i] = np.concatenate((out[i], [np.nan] * (size - out[i].size)))
                     hdf.create_dataset(
-                        'test_indices', (k_folds, size), np.int32, np.stack(out))
+                        'test_indices', (k_folds, size), np.uint32, np.stack(out))
                 # Restore the original NPP dataset
                 observed_npp = _observed_npp.copy()
                 # Set to NaN all the test indices
@@ -1255,9 +1383,9 @@ class CalibrationAPI(object):
                 # And make sure to subset to the chosen PFT!
                 for arg in prior[key].keys():
                     prior[key][arg] = prior[key][arg][pft]
-            sampler.run(
+            sampler.run( # Only show the trace plot if not using k-folds
                 observed_npp, drivers, prior = prior, save_fig = save_fig,
-                **kwargs)
+                show_fig = (k_folds == 1), **kwargs)
 
 
 if __name__ == '__main__':
