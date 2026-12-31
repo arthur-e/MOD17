@@ -299,6 +299,11 @@ class CoordinateTransformations(unittest.TestCase):
             modis_to_wgs84(np.stack(self.sinusoidal_coords, axis = -1)).round(1)
         ).all())
 
+    def test_modis_row_col_from_wgs84_250m(self):
+        'A point near the southeast corner of h20v08 should fit a 4800 x 4800 tile.'
+        row_col = modis_row_col_from_wgs84((29.96, 0.24), nominal = 250)
+        np.testing.assert_array_equal(row_col, (4684, 4780))
+
     def test_modis_row_col_from_wgs84_500m(self):
         'Should correctly determine MODIS row, column from WGS84 coordinates'
         for i, pair in enumerate(self.wgs84_coords):
@@ -317,6 +322,12 @@ class CoordinateTransformations(unittest.TestCase):
             r, c = modis_row_col_from_wgs84(pair, nominal = 1000)
             answer = self.row_col_1000m[i]
             self.assertTrue(r == answer[0] and c == answer[1])
+
+    def test_modis_row_col_to_wgs84_250m(self):
+        'Should locate the center of a 250 m pixel in h20v08.'
+        coords = modis_row_col_to_wgs84((4684, 4780), h = 20, v = 8, nominal = 250)
+        # 480 pixels per sinusoidal degree; allow for rounded tile extents.
+        np.testing.assert_allclose(coords, (29.959639, 0.240625), atol = 0.0002)
 
     def test_modis_row_col_to_wgs84_500m(self):
         'Should correctly determine WGS84 coordinates from MODIS row, column'
