@@ -13,7 +13,7 @@ from numbers import Number
 from typing import Sequence, Tuple, Iterable
 
 SPHERE_RADIUS = 6371007.181 # Radius of ideal sphere, meters
-TILE_LINES = {250: 5000, 500: 2400, 1000: 1200} # Num. lines by nominal res.
+TILE_LINES = {250: 4800, 500: 2400, 1000: 1200} # Num. lines by nominal res.
 TILE_SIZE = 1111950 # Width and height of MODIS tile in projection plane
 XMIN = -20015109 # Western limit of projection plane, meters
 YMAX = 10007555 # Nothern limit of projection plane, meters
